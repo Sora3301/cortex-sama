@@ -5,12 +5,13 @@ import json
 import math
 import subprocess
 import os
+import time #修改：引入time作为暂停
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, DataLoader
 
 import config as C
 from config import Action_type as Action_type
@@ -84,20 +85,40 @@ def parse_finger_jsonl(jsonl_path: str, total_frames: int | None = None) -> list
 
 class VideoChunkDataset(Dataset):
     def __init__(
+            #修改：直接扫描data_dir
         self,
-        video: list[str],
-        teaching_data: list[list[Frame_teacher]],
-        start: list[int],
         T: int,
         warmup: int,
+        data_dir: str,
         fps: float = 60.0,
     ) -> None:
-        self.video = video
-        self.teaching_data = teaching_data
-        self.start = start
         self.T = T
         self.warmup = warmup
         self.fps = fps
+        self.samples = []
+        #建立缓存目录
+        self.cache = {}
+        print(f"正在扫描{data_dir}...")
+        for paths, dirs,files in os.walk(data_dir):
+            video_path = None
+            jsonl_path = None
+
+            for file_name in files:
+                if file_name.endswith(".mp4"):
+                    video_path = os.path.join(paths,file_name)
+                elif file_name.endswith(".jsonl"):
+                    jsonl_path = os.path.join(paths,file_name)
+
+            if video_path and jsonl_path:
+                import cv2
+                cap = cv2.VideoCapture(video_path)
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                cap.release()
+
+                if total_frames > self.warmup +self.T:
+                    for start_idx in range (self.warmup,total_frames-self.T+1):
+                        self.samples.append((video_path,jsonl_path,start_idx))
+        print(f"扫描完成，提取了{len(self.samples)}个训练片段")
 
     def __len__(self):
         return len(self.start)
@@ -133,9 +154,7 @@ class VideoChunkDataset(Dataset):
         return video_array
 
     def __getitem__(self, index):
-        vid_path = self.video[index]
-        start_idx = self.start[index]
-        labels = self.teaching_data[index]
+        vid_path,chart_path, start_idx = self.samples[index] 
         
         total_frames = self.warmup + self.T
         read_start = start_idx - self.warmup
@@ -144,6 +163,10 @@ class VideoChunkDataset(Dataset):
         
         warmup_x = torch.from_numpy(video_np[:self.warmup]).float() / 255.0
         target_x = torch.from_numpy(video_np[self.warmup:]).float() / 255.0
+
+        if chart_path not in self.cache:
+            self.cache[chart_path] = parse_finger_jsonl(chart_path)
+        labels = self.cache[chart_path]
         
         max_slots = C.n_slot
         chunk_len = self.T
@@ -165,59 +188,25 @@ class VideoChunkDataset(Dataset):
         return warmup_x, target_x, type_label, coord_label
 
 if __name__ == "__main__":
-    # 记得换成测试的路径
+    # 路径直接给最外层的大文件夹
     data_dir = "C:/Users/HUAWEI/OneDrive/Desktop/Mapset/map-set-train/map-set-train.dir"
     
-    videos = []
-    all_teaching_data = []
-    starts = []
+    dataset = VideoChunkDataset(T=16, warmup=4, data_dir=data_dir)
     
-    print("正在扫描文件夹并解析...")
-    for paths, dirs, files in os.walk(data_dir):
-        video_path = None
-        jsonl_path = None  
-        json_path = None
-        
-        for file_name in files:
-            if file_name.endswith(".mp4"):
-                video_path = os.path.join(paths, file_name)
-            elif file_name.endswith(".jsonl"):
-                jsonl_path = os.path.join(paths, file_name)
-            elif file_name.endswith(".json"): # 兼容你原来的
-                json_path = os.path.join(paths, file_name)
-                
-        target_chart = jsonl_path if jsonl_path else json_path
-        
-        if video_path and target_chart:
-            if target_chart.endswith(".jsonl"):
-                frame_labels = parse_finger_jsonl(target_chart)
-            else:
-                continue 
-                
-            videos.append(video_path)
-            all_teaching_data.append(frame_labels)
-            starts.append(100)  
+    # 使用 DataLoader 来进行搬运
+    # batch_size=4 代表每次只拿 4 个切片
+    # 如果电脑还是卡，把 4 改成 2 甚至 1。
+    dataloader = DataLoader(dataset, batch_size=4, num_workers=0)
+    
+    print("\n开始压力测试(全量)...")
+    start_time = time.time()
+    for batch_idx, (warmup_x, target_x, type_label, coord_label) in enumerate(dataloader):
+        if batch_idx % 10 == 0:
+            print(f"处理进度: 第 {batch_idx} 个 Batch (已处理 {batch_idx * 4} 个片段) | 视频形状: {warmup_x.shape}")
+            time.sleep(0.1) 
+        if batch_idx >= 50:
+            print("测试了 50 个 Batch,防死机主动停止")
+            break
             
-            if len(videos) >= 1: #
-                break
-
-    if len(videos) > 0:
-        print(f"成功解析 {len(videos)} 组数据")
-        
-        dataset = VideoChunkDataset(
-            video=videos, 
-            teaching_data=all_teaching_data, 
-            start=starts, 
-            T=16, 
-            warmup=4
-        )
-        
-        warmup_x, target_x, type_label, coord_label = dataset[0]
-        
-        print("\n读取成功！")
-        print("Warmup 图像形状:", warmup_x.shape)    # [4, 3, 180, 320]
-        print("Target 图像形状:", target_x.shape)    # [16, 3, 180, 320]
-        print("动作类型形状:", type_label.shape)     # [16, 4]
-        print("动作坐标形状:", coord_label.shape)    # [16, 4, 2]
-    else:
-        print("Notfound")
+    end_time = time.time()
+    print(f"\n测试完毕,总耗时: {end_time - start_time:.2f} 秒")
