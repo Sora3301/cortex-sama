@@ -70,6 +70,31 @@ def make_gaussian_heatmap(
     return log_target.exp().view(*coord_label.shape[:-1], H, W)
 
 
+def resolve_amp(
+    device: str,
+    use_amp: bool = C.use_amp,
+    amp_dtype: str = C.amp_dtype,
+) -> tuple[bool, torch.dtype]:
+    """解析混合精度配置，返回 (是否启用 AMP, autocast dtype)。"""
+    if not use_amp or not str(device).startswith("cuda") or not torch.cuda.is_available():
+        return False, torch.float32
+    mode = amp_dtype.lower().strip()
+    if mode in ("fp32", "float32", "off", "none"):
+        return False, torch.float32
+    if mode == "auto":
+        if torch.cuda.is_bf16_supported():
+            return True, torch.bfloat16
+        return True, torch.float16
+    if mode in ("bf16", "bfloat16"):
+        if torch.cuda.is_bf16_supported():
+            return True, torch.bfloat16
+        print("warning: 当前 GPU 不支持 bf16，自动回退到 fp16")
+        return True, torch.float16
+    if mode in ("fp16", "float16"):
+        return True, torch.float16
+    raise ValueError(f"不支持的 amp_dtype: {amp_dtype}")
+
+
 # 损失函数
 # 如果id持续绑定槽位，可能需要匹配手指的编号（未实现）
 def compute_loss(
@@ -83,6 +108,9 @@ def compute_loss(
     heat_w: float = C.heat_w,
     heat_sigma: float = C.heat_sigma,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # 损失项统一在 fp32 下计算，避免混合精度下交叉熵与 KL 散度精度损失/溢出
+    logits = logits.float()
+    coords = coords.float()
     n_types = logits.size(-1)
     type_loss = F.cross_entropy(
         logits.reshape(-1, n_types),
@@ -96,6 +124,7 @@ def compute_loss(
     coord_loss = diff.pow(2).sum() / (2 * coord_num).clamp(min=1)
 
     if heat is not None and heat_w > 0:
+        heat = heat.float()
         target_prob = make_gaussian_heatmap(
             coord_label, heat.shape[-2:], sigma=heat_sigma
         )
@@ -119,11 +148,14 @@ def evaluate(
     class_weights: torch.Tensor | None = None,
     heat_w: float = C.heat_w,
     heat_sigma: float = C.heat_sigma,
+    use_amp: bool = C.use_amp,
+    amp_dtype: str = C.amp_dtype,
 ) -> dict[str, float]:
     if class_weights is None:
         class_weights = torch.tensor(
             C.class_weight, dtype=torch.float32, device=device
         )
+    amp_on, autocast_dtype = resolve_amp(device, use_amp, amp_dtype)
     model.eval()
     total_type_loss = torch.zeros((), device=device)
     total_coord_loss = torch.zeros((), device=device)
@@ -144,7 +176,8 @@ def evaluate(
         type_label = type_label.to(device, non_blocking = True)
         coord_label = coord_label.to(device, non_blocking = True)
 
-        logits, coords, h, _, heat = model(x, warmup, return_heat=True)
+        with torch.amp.autocast("cuda", dtype=autocast_dtype, enabled=amp_on):
+            logits, coords, h, _, heat = model(x, warmup, return_heat=True)
         loss, type_loss, coord_loss, heat_loss, coord_num = compute_loss(
             logits, coords, type_label, coord_label, coord_w, class_weights,
             heat=heat, heat_w=heat_w, heat_sigma=heat_sigma,
@@ -163,7 +196,7 @@ def evaluate(
         active_mask = type_label > Action_type.TYPE_IDLE.value
         mask = active_mask.unsqueeze(-1)
         coord_err = torch.where(
-            mask, (coords - coord_label).abs(), torch.zeros_like(coords)
+            mask, (coords.float() - coord_label).abs(), torch.zeros_like(coords, dtype=torch.float32)
         )
         total_coord_err += coord_err.sum()
         total_active_coords += coord_num * coords.size(-1)
@@ -210,8 +243,21 @@ def train_chunks(
     device: str = C.device,
     save_dir: str = C.save_dir,
     log_interval: int = 20,
+    use_amp: bool = C.use_amp,
+    amp_dtype: str = C.amp_dtype,
+    grad_clip: float = C.grad_clip,
+    warmup_steps: int = C.warmup_steps,
 ) -> None:
     model.to(device)
+    amp_on, autocast_dtype = resolve_amp(device, use_amp, amp_dtype)
+    scaler = torch.amp.GradScaler(
+        "cuda", enabled=(amp_on and autocast_dtype == torch.float16)
+    )
+    print(
+        f"  AMP: {'enabled' if amp_on else 'disabled'} "
+        f"(dtype={autocast_dtype}, grad_scaler={scaler.is_enabled()}, "
+        f"grad_clip={grad_clip}, warmup_steps={warmup_steps})"
+    )
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     # 余弦退火：lr 随 epoch 从 lr 平滑衰减到 lr * lr_min_ratio
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -240,6 +286,7 @@ def train_chunks(
         writer.writerow(log_header)
     print(f"  training log: {log_file}")
     best_val_loss = float("inf")
+    global_step = 0
     for i in range(1, epochs + 1):
         model.train()
         lr_now = opt.param_groups[0]["lr"]   # 本轮实际使用的学习率
@@ -249,8 +296,16 @@ def train_chunks(
         total_heat_loss = torch.zeros((), device=device)
         epoch_size = 0
         total_coord_num = torch.zeros((), dtype=torch.long, device=device)
+        opt_stepped = False
         for warmup, x, type_label, coord_label in train_loader:
             step_idx += 1
+            global_step += 1
+            if warmup_steps > 0 and global_step <= warmup_steps:
+                warm_lr = lr * (0.1 + 0.9 * (global_step / warmup_steps))
+                for pg in opt.param_groups:
+                    pg["lr"] = warm_lr
+                lr_now = warm_lr
+
             warmup = warmup.to(device, non_blocking = True)
             x = x.to(device, non_blocking = True)
             if warmup.dtype == torch.uint8:
@@ -260,15 +315,24 @@ def train_chunks(
             type_label = type_label.to(device, non_blocking = True)
             coord_label = coord_label.to(device, non_blocking = True)
 
-            logits, coords, h, _, heat = model(x, warmup, return_heat=True)
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=autocast_dtype, enabled=amp_on):
+                logits, coords, h, _, heat = model(x, warmup, return_heat=True)
             loss, type_loss, coord_loss, heat_loss, coord_num = compute_loss(
                 logits, coords, type_label, coord_label, coord_w, class_weights,
                 heat=heat, heat_w=heat_w, heat_sigma=heat_sigma,
             )
 
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
+            scale_before = scaler.get_scale() if scaler.is_enabled() else 0.0
+            scaler.scale(loss).backward()
+            if grad_clip > 0:
+                if scaler.is_enabled():
+                    scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+            scaler.step(opt)
+            scaler.update()
+            if not scaler.is_enabled() or scaler.get_scale() >= scale_before:
+                opt_stepped = True
 
             bs = x.size(0) # batch_size可能不同，每个样本帧数必定相同
             total_type_loss += type_loss.detach() * bs
@@ -301,7 +365,8 @@ def train_chunks(
             f" coord_loss={avg_coord_loss:.4f} heat_loss={avg_heat_loss:.4f}"
             f" lr={lr_now:.2e}"
         )
-        scheduler.step()   # 本轮 opt.step 全部完成后更新学习率
+        if opt_stepped and global_step >= warmup_steps:
+            scheduler.step()   # 本轮 opt.step 全部完成后更新学习率
 
         # 每轮保存权重快照（按 epoch 命名），last.pt 指向最新一轮；有验证集时另存 best.pt
         torch.save(model.state_dict(), save_path / f"epoch_{i:03d}.pt")
@@ -313,6 +378,7 @@ def train_chunks(
             metrics = evaluate(
                 model, val_loader, coord_w, device, class_weights,
                 heat_w=heat_w, heat_sigma=heat_sigma,
+                use_amp=use_amp, amp_dtype=amp_dtype,
             )
             if metrics["loss"] < best_val_loss:
                 best_val_loss = metrics["loss"]
@@ -396,6 +462,7 @@ def build_chunks(
     seed: int,
     m_train: int,
     n_val: int,
+    lead_frames: int = C.lead_frames,
 ) -> tuple[ChunkSet, ChunkSet]:
     """遍历所有谱面：前 m_train 个进训练集，最后 n_val 个进验证集，其余跳过。"""
     items = sorted(dataPairs.items())
@@ -426,8 +493,9 @@ def build_chunks(
             frame_num,
         )
 
-        for frame in range(C.warmup_len, frame_num - C.seq_len + 1, C.seq_len):
-            chunk_max_slot = D.count_max_slot(frame_label, frame)
+        last_start = frame_num - C.seq_len - lead_frames
+        for frame in range(C.warmup_len, last_start + 1, C.seq_len):
+            chunk_max_slot = D.count_max_slot(frame_label, frame + lead_frames)
             if chunk_max_slot > C.n_slot:
                 continue
             if is_train and chunk_max_slot == 0 and rng_train.random() >= C.p_empty_chunk:
@@ -442,6 +510,8 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 
 
 def main() -> None:
@@ -459,10 +529,12 @@ def main() -> None:
         seed=C.seed,
         m_train=C.n_train,
         n_val=C.n_val,
+        lead_frames=C.lead_frames,
     )
     print(
         f"训练谱面/样本: {len(set(train_names))}/{len(train_starts)} | "
-        f"验证谱面/样本: {len(set(val_names))}/{len(val_starts)}"
+        f"验证谱面/样本: {len(set(val_names))}/{len(val_starts)} | "
+        f"lead_frames={C.lead_frames} | save_dir={C.save_dir}"
     )
 
     train_dataset = D.VideoChunkDataset(
@@ -472,6 +544,7 @@ def main() -> None:
         C.seq_len,
         C.warmup_len,
         normalize=False,
+        lead_frames=C.lead_frames,
     )
     val_dataset = D.VideoChunkDataset(
         val_names,
@@ -480,6 +553,7 @@ def main() -> None:
         C.seq_len,
         C.warmup_len,
         normalize=False,
+        lead_frames=C.lead_frames,
     )
 
     train_loader: DataLoader[Any] = DataLoader(
@@ -515,6 +589,10 @@ def main() -> None:
         device = C.device,
         save_dir=C.save_dir,
         log_interval=C.log_interval,
+        use_amp=C.use_amp,
+        amp_dtype=C.amp_dtype,
+        grad_clip=C.grad_clip,
+        warmup_steps=C.warmup_steps,
     )
     return
 

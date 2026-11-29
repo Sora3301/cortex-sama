@@ -322,12 +322,16 @@ def match_notes(
     gt_notes: list[NoteEvent],
     pred_notes: list[NoteEvent],
     fps: float,
+    lead_frames: int = 0,
 ) -> list[tuple[NoteEvent, NoteEvent | None]]:
-    """按时间和 x 坐标把预测音符匹配到标签音符。"""
+    """按时间和 x 坐标把预测音符匹配到标签音符。
+
+    lead_frames > 0 时，预测在第 t 帧的动作对应第 t + lead_frames 帧的音符。
+    """
     max_delta = math.ceil(MATCH_WINDOW * fps)
     by_frame: dict[int, list[int]] = {}
     for i, pred in enumerate(pred_notes):
-        by_frame.setdefault(pred.frame, []).append(i)
+        by_frame.setdefault(pred.frame + lead_frames, []).append(i)
 
     used = [False] * len(pred_notes)
     matched: list[tuple[NoteEvent, NoteEvent | None]] = []
@@ -347,7 +351,7 @@ def match_notes(
                 dx = abs(pred.x - gt.x)
                 if dx > MATCH_X:
                     continue
-                dt = abs(pred.frame - gt.frame) / fps
+                dt = abs((pred.frame + lead_frames) - gt.frame) / fps
                 key = dt + MATCH_TIME_WEIGHT * dx
                 if best is None or key < best[0]:
                     best = (key, i)
@@ -363,6 +367,7 @@ def match_notes(
 def score_matches(
     matches: list[tuple[NoteEvent, NoteEvent | None]],
     fps: float,
+    lead_frames: int = 0,
 ) -> dict[str, object]:
     scorer = PhiraScore(num_notes=len(matches))
 
@@ -371,7 +376,7 @@ def score_matches(
             scorer.commit(Judgement.MISS)
             continue
 
-        offset = (pred.frame - gt.frame) / fps
+        offset = ((pred.frame + lead_frames) - gt.frame) / fps
         judgement = judge_tap(offset)
 
         if gt.kind == "flick":
@@ -396,7 +401,7 @@ def score_matches(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="视频推理 + Phira 计分")
-    p.add_argument("--ckpt", default="checkpoints/checkpoints1114/best.pt", help=".pt 权重路径")
+    p.add_argument("--ckpt", default=f"{C.save_dir}/best.pt", help=".pt 权重路径")
     p.add_argument(
         "--video",
         default="../map-set-video2/A Lasting Promise [AT Lv.18] [7039].mp4",
@@ -408,6 +413,8 @@ def parse_args() -> argparse.Namespace:
         help="对应标签 JSONL 路径",
     )
     p.add_argument("--seq", type=int, default=1, help="每块帧数")
+    p.add_argument("--lead", type=int, default=C.lead_frames,
+                   help="训练时的标签提前帧数 lead_frames（评估旧版 lead=0 权重时请传 --lead 0）")
     p.add_argument("--max-frames", type=int, default=0,
                    help="最多读取多少帧，0 表示整段视频")
     p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
@@ -458,12 +465,27 @@ def main() -> None:
     infer_timing = prediction.timing
 
     t0 = time.perf_counter()
-    matches = match_notes(gt_notes, pred_notes, video.fps)
+    matches = match_notes(gt_notes, pred_notes, video.fps, lead_frames=args.lead)
     match_ms = (time.perf_counter() - t0) * 1000.0
 
     t0 = time.perf_counter()
-    result = score_matches(matches, video.fps)
+    result = score_matches(matches, video.fps, lead_frames=args.lead)
     score_ms = (time.perf_counter() - t0) * 1000.0
+
+    matched_offsets_ms = [
+        (pred.frame - gt.frame) / video.fps * 1000.0
+        for gt, pred in matches
+        if pred is not None
+    ]
+    result["lead_frames"] = args.lead
+    if matched_offsets_ms:
+        arr = np.asarray(matched_offsets_ms, dtype=np.float64)
+        result["raw_offset_ms"] = {
+            "mean": round(float(arr.mean()), 2),
+            "median": round(float(np.median(arr)), 2),
+            "p10": round(float(np.percentile(arr, 10)), 2),
+            "p90": round(float(np.percentile(arr, 90)), 2),
+        }
 
     t0 = time.perf_counter()
     if args.out:

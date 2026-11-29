@@ -147,6 +147,7 @@ class VideoChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, 
         warmup: int,  # warmup大小
         video_dir: str | Path = C.video_path,
         normalize: bool = True,
+        lead_frames: int = C.lead_frames,
     ) -> None:
         if not (len(video) == len(teaching_data) == len(start)):
             raise ValueError("video / teaching_data / start 长度必须一致")
@@ -154,6 +155,8 @@ class VideoChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, 
             raise ValueError("T 必须大于 0")
         if warmup < 0:
             raise ValueError("warmup 不能为负数")
+        if lead_frames < 0:
+            raise ValueError("lead_frames 不能为负数")
         if any(s < warmup for s in start):
             raise ValueError("start 中的帧号必须 >= warmup")
         self.video = video
@@ -161,6 +164,7 @@ class VideoChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, 
         self.start = start
         self.T = T
         self.warmup = warmup
+        self.lead_frames = lead_frames
         self.video_dir = Path(video_dir)
         self.normalize = normalize
         self.n_slots = C.n_slot
@@ -240,7 +244,7 @@ class VideoChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, 
         type_label = torch.zeros(self.T, self.n_slots, dtype=torch.long)
         coord_label = torch.zeros(self.T, self.n_slots, 2, dtype=torch.float32)
         for t in range(self.T):
-            pos = s + t
+            pos = s + t + self.lead_frames
             frame_label = labels[pos] if 0 <= pos < len(labels) else None
             if frame_label is None:
                 continue

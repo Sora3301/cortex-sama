@@ -32,11 +32,11 @@ class CNNBackbone(nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """返回 (f4, f5)，形状分别为 (N,128,12,20) 和 (N,256,6,10)。"""
-        x = F.relu(self.conv1(x))
-        x = F.relu(self.conv2(x))
-        x = F.relu(self.conv3(x))
-        f4 = F.relu(self.conv4(x))
-        f5 = F.relu(self.conv5(f4))
+        x = F.leaky_relu(self.conv1(x), 0.1)
+        x = F.leaky_relu(self.conv2(x), 0.1)
+        x = F.leaky_relu(self.conv3(x), 0.1)
+        f4 = F.leaky_relu(self.conv4(x), 0.1)
+        f5 = F.leaky_relu(self.conv5(f4), 0.1)
         return f4, f5
 
 
@@ -50,7 +50,8 @@ class FPNFusion(nn.Module):
         self.out_ch = out_ch
         self.smooth = nn.Sequential(
             nn.Conv2d(out_ch + 2, out_ch, kernel_size=3, padding=1),
-            nn.ReLU(inplace=True),
+            nn.GroupNorm(16, out_ch),
+            nn.LeakyReLU(0.1, inplace=True),
         )
 
     def forward(self, f4: torch.Tensor, f5: torch.Tensor) -> torch.Tensor:
@@ -95,7 +96,7 @@ class CausalBlock(nn.Module):
         # x: (N, C, T)
         pad = (self.kernel_size - 1) * self.dilation
         x_pad = F.pad(x, (pad, 0))
-        return x + F.relu(self.conv(x_pad))
+        return x + F.leaky_relu(self.conv(x_pad), 0.1)
 
 
 class CausalTCN(nn.Module):
@@ -165,10 +166,12 @@ class HeatmapHead(nn.Module):
         super().__init__()
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, 128, kernel_size=3, padding=1),
-            nn.ReLU(inplace=True),
+            nn.GroupNorm(8, 128),
+            nn.LeakyReLU(0.1, inplace=True),
             nn.Upsample(size=out_size, mode="bilinear", align_corners=False),
             nn.Conv2d(128, 64, kernel_size=3, padding=1),
-            nn.ReLU(inplace=True),
+            nn.GroupNorm(8, 64),
+            nn.LeakyReLU(0.1, inplace=True),
             nn.Conv2d(64, n_slots, kernel_size=1),
         )
 
@@ -271,7 +274,8 @@ class TypeHead(nn.Module):
         )
         self.local_proj = nn.Sequential(
             nn.Conv2d(local_ch, slot_dim, kernel_size=3, padding=1),
-            nn.ReLU(inplace=True),
+            nn.GroupNorm(8, slot_dim),
+            nn.LeakyReLU(0.1, inplace=True),
         )
         self.slot_emb = nn.Embedding(n_slots, slot_emb_dim)
         self.slot_in = nn.Sequential(
