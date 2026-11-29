@@ -28,6 +28,7 @@ pyrefly.toml
 htmlcov/
 .tox/
 .nox/
+checkpoints/
 
 # Jupyter
 .ipynb_checkpoints/
