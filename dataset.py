@@ -15,6 +15,8 @@ dataset.py —— 数据扫描、事件流解析、视频帧读取与 PyTorch Da
 """
 import json
 import math
+import random
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -23,10 +25,37 @@ from typing import Any
 import av
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
 import config as C
 from config import Action_type as Action_type
+
+
+@torch.no_grad()
+def yuv420p_to_rgb_chw(
+    yuv: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """将 (..., H*3//2, W) uint8 YUV420p (BT.601 limited) 在 GPU 上低显存转为 (..., 3, H, W) ∈ [0, 1]。"""
+    prefix = yuv.shape[:-2]
+    h32, w = yuv.shape[-2], yuv.shape[-1]
+    h = (h32 * 2) // 3
+    flat = yuv.reshape(-1, h32, w)
+    n = flat.shape[0]
+
+    y = flat[:, :h, :].float()
+    y.sub_(16.0).mul_(1.16438356 / 255.0)
+
+    uv = flat[:, h:, :].reshape(n, 2, h // 2, w // 2).float()
+    uv.sub_(128.0).mul_(1.0 / 255.0)
+    u = uv[:, 0].repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+    v = uv[:, 1].repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+
+    rgb = torch.empty((n, 3, h, w), dtype=out_dtype, device=yuv.device)
+    rgb[:, 0].copy_(y.add(v, alpha=1.59602678).clamp_(0.0, 1.0))
+    rgb[:, 1].copy_(y.add(u, alpha=-0.39176229).add_(v, alpha=-0.81296765).clamp_(0.0, 1.0))
+    rgb[:, 2].copy_(y.add(u, alpha=2.01723214).clamp_(0.0, 1.0))
+    return rgb.reshape(*prefix, 3, h, w)
 
 
 
@@ -253,3 +282,287 @@ class VideoChunkDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, 
                 coord_label[t, i, 0] = slot.x
                 coord_label[t, i, 1] = slot.y
         return warmup, x, type_label, coord_label
+
+
+def _build_chunk_labels(
+    labels: list[Frame_teacher],
+    start: int,
+    T: int,
+    n_slots: int,
+    lead_frames: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    type_label = torch.zeros(T, n_slots, dtype=torch.long)
+    coord_label = torch.zeros(T, n_slots, 2, dtype=torch.float32)
+    n_labels = len(labels)
+    for t in range(T):
+        pos = start + t + lead_frames
+        if 0 <= pos < n_labels:
+            frame_label = labels[pos]
+            for i, slot in enumerate(frame_label.slot[:n_slots]):
+                type_label[t, i] = slot.type.value
+                coord_label[t, i, 0] = slot.x
+                coord_label[t, i, 1] = slot.y
+    return type_label, coord_label
+
+
+class _VideoChunkStream:
+    """单条视频的顺序解码流：零重复 seek、复用相邻 chunk 重叠的 warmup 帧、直接输出 yuv420p。"""
+
+    def __init__(
+        self,
+        path: str,
+        starts: list[int],
+        labels: list[Frame_teacher],
+        T: int,
+        warmup: int,
+        n_slots: int,
+        lead_frames: int,
+    ) -> None:
+        self.path = path
+        self.starts = starts
+        self.labels = labels
+        self.T = T
+        self.warmup = warmup
+        self.n_slots = n_slots
+        self.lead_frames = lead_frames
+
+        self.container = av.open(path)
+        if not self.container.streams.video:
+            self.container.close()
+            raise RuntimeError(f"视频文件不含视频流: {path}")
+        self.stream = self.container.streams.video[0]
+        self.stream.thread_count = 1
+        rate = self.stream.average_rate or self.stream.guessed_rate
+        tb = self.stream.time_base
+        if rate is None or rate <= 0 or tb is None:
+            self.container.close()
+            raise RuntimeError(f"无法读取视频帧率或 time_base: {path}")
+        self.start_pts = self.stream.start_time if self.stream.start_time is not None else 0
+        self.step_pts = Fraction(1) / (rate * tb)
+
+        self._decoder = self.container.decode(self.stream)
+        self._chunk_idx = 0
+        self._last_decoded = -1
+        self._cache: dict[int, np.ndarray] = {}
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._cache.clear()
+            self.container.close()
+
+    def _seek_before(self, target_frame: int) -> None:
+        target_pts = self.start_pts + round(target_frame * self.step_pts)
+        self.container.seek(target_pts, backward=True, any_frame=False, stream=self.stream)
+        self._decoder = self.container.decode(self.stream)
+        self._cache.clear()
+        self._last_decoded = -1
+
+    def next_chunk(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if self._closed or self._chunk_idx >= len(self.starts):
+            self.close()
+            return None
+
+        s = self.starts[self._chunk_idx]
+        self._chunk_idx += 1
+        win_start = s - self.warmup
+        win_end = s + self.T  # exclusive
+
+        # 若下一个需要帧距离当前解码位置很远（如跳过很长一段空片头），单次 seek 跳过空段
+        if win_start - self._last_decoded > 150:
+            self._seek_before(win_start)
+
+        # 释放不再被当前或后续 chunk 需要的历史帧
+        if self._cache:
+            for k in [k for k in self._cache if k < win_start]:
+                del self._cache[k]
+
+        while self._last_decoded < win_end - 1:
+            try:
+                frame = next(self._decoder)
+            except StopIteration:
+                self.close()
+                raise RuntimeError(
+                    f"视频 {self.path} 顺序解码提前结束（需要到第 {win_end - 1} 帧，仅解到 {self._last_decoded} 帧）"
+                )
+            if frame.pts is not None:
+                fidx = round((frame.pts - self.start_pts) / self.step_pts)
+            else:
+                fidx = self._last_decoded + 1
+            self._last_decoded = fidx
+            if win_start <= fidx < win_end:
+                self._cache[fidx] = frame.to_ndarray(format="yuv420p")
+
+        # 取出 [win_start, win_end) 拼接成 (warmup, H32, W) 和 (T, H32, W) uint8
+        frames_list = [self._cache[i] for i in range(win_start, win_end)]
+        if self.warmup > 0:
+            warmup_np = np.stack(frames_list[: self.warmup], axis=0)
+        else:
+            h32, w = frames_list[0].shape
+            warmup_np = np.empty((0, h32, w), dtype=np.uint8)
+        x_np = np.stack(frames_list[self.warmup :], axis=0)
+
+        # 顺手清理比下一 chunk 起点更早的缓存帧
+        if self._chunk_idx < len(self.starts):
+            next_win_start = self.starts[self._chunk_idx] - self.warmup
+            for k in [k for k in self._cache if k < next_win_start]:
+                del self._cache[k]
+        else:
+            self.close()
+
+        type_label, coord_label = _build_chunk_labels(
+            self.labels, s, self.T, self.n_slots, self.lead_frames
+        )
+        return (
+            torch.from_numpy(warmup_np),
+            torch.from_numpy(x_np),
+            type_label,
+            coord_label,
+        )
+
+
+class StreamingVideoChunkDataset(
+    IterableDataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+):
+    """高速流式视频块数据集：顺序解码 + 多视频交错 + worker 内随机缓冲池 + raw YUV420p 输出。
+
+    相比随机 seek 的 VideoChunkDataset：
+      - 零 GOP 回退浪费、复用相邻 chunk 的 warmup 重叠帧；
+      - Worker 不跑 CPU swscale 转 RGB、不做 CPU permute/contiguous；
+      - 传输体积减半（YUV420p 为 1.5 B/px），在 GPU 上通过 yuv420p_to_rgb_chw() 转 RGB+CHW。
+    """
+
+    def __init__(
+        self,
+        video: list[str],
+        teaching_data: list[list[Frame_teacher]],
+        start: list[int],
+        T: int,
+        warmup: int,
+        video_dir: str | Path = C.video_path,
+        lead_frames: int = C.lead_frames,
+        shuffle: bool = True,
+        shuffle_buffer: int = C.shuffle_buffer,
+        open_videos: int = C.open_videos,
+        seed: int = C.seed,
+    ) -> None:
+        if not (len(video) == len(teaching_data) == len(start)):
+            raise ValueError("video / teaching_data / start 长度必须一致")
+        if T <= 0:
+            raise ValueError("T 必须大于 0")
+        if warmup < 0:
+            raise ValueError("warmup 不能为负数")
+        if lead_frames < 0:
+            raise ValueError("lead_frames 不能为负数")
+        if any(s < warmup for s in start):
+            raise ValueError("start 中的帧号必须 >= warmup")
+
+        self.T = T
+        self.warmup = warmup
+        self.lead_frames = lead_frames
+        self.n_slots = C.n_slot
+        self.video_dir = Path(video_dir)
+        self.shuffle = shuffle
+        self.shuffle_buffer = max(0, shuffle_buffer) if shuffle else 0
+        self.open_videos = max(1, open_videos) if shuffle else 1
+        self.seed = seed
+        self._iter_epoch = 0
+
+        # 按视频分组，同时保证每条视频内的 start 升序（便于顺序流式解码）
+        grouped: dict[str, tuple[list[int], list[Frame_teacher]]] = {}
+        for name, lbl, s in zip(video, teaching_data, start):
+            entry = grouped.get(name)
+            if entry is None:
+                grouped[name] = ([s], lbl)
+            else:
+                entry[0].append(s)
+
+        self.video_specs: list[tuple[str, list[int], list[Frame_teacher]]] = []
+        total_chunks = 0
+        for name, (starts_list, lbl) in grouped.items():
+            starts_list.sort()
+            p = Path(name)
+            resolved = str(p) if p.is_file() else str(self.video_dir / name)
+            self.video_specs.append((resolved, starts_list, lbl))
+            total_chunks += len(starts_list)
+        self._total_chunks = total_chunks
+
+    def __len__(self) -> int:
+        return self._total_chunks
+
+    def __iter__(
+        self,
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        self._iter_epoch += 1
+        worker_info = get_worker_info()
+        worker_id = worker_info.id if worker_info is not None else 0
+        num_workers = worker_info.num_workers if worker_info is not None else 1
+
+        specs = list(self.video_specs)
+        if self.shuffle:
+            # 所有 worker 使用相同 epoch 种子打乱视频列表，再按模切分，保证每轮全覆盖且零重复
+            epoch_rng = random.Random(self.seed + self._iter_epoch * 100003)
+            epoch_rng.shuffle(specs)
+        my_specs = specs[worker_id::num_workers]
+
+        rng = random.Random(self.seed + self._iter_epoch * 100003 + worker_id * 997 + 17)
+        pending = iter(my_specs)
+        active_streams: list[_VideoChunkStream] = []
+
+        def refill_streams() -> None:
+            while len(active_streams) < self.open_videos:
+                try:
+                    path, starts_list, lbl = next(pending)
+                except StopIteration:
+                    break
+                active_streams.append(
+                    _VideoChunkStream(
+                        path=path,
+                        starts=starts_list,
+                        labels=lbl,
+                        T=self.T,
+                        warmup=self.warmup,
+                        n_slots=self.n_slots,
+                        lead_frames=self.lead_frames,
+                    )
+                )
+
+        def pull_one() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+            while True:
+                refill_streams()
+                if not active_streams:
+                    return None
+                idx = rng.randrange(len(active_streams)) if len(active_streams) > 1 else 0
+                sample = active_streams[idx].next_chunk()
+                if sample is not None:
+                    return sample
+                active_streams[idx].close()
+                active_streams.pop(idx)
+
+        buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        try:
+            if self.shuffle_buffer <= 1:
+                while True:
+                    sample = pull_one()
+                    if sample is None:
+                        break
+                    yield sample
+            else:
+                while len(buf) < self.shuffle_buffer:
+                    sample = pull_one()
+                    if sample is None:
+                        break
+                    buf.append(sample)
+                while buf:
+                    out_idx = rng.randrange(len(buf))
+                    nxt = pull_one()
+                    if nxt is not None:
+                        out = buf[out_idx]
+                        buf[out_idx] = nxt
+                        yield out
+                    else:
+                        yield buf.pop(out_idx)
+        finally:
+            for st in active_streams:
+                st.close()

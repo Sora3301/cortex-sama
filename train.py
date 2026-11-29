@@ -139,6 +139,23 @@ def compute_loss(
     loss = type_loss + coord_w * coord_loss + heat_w * heat_loss
     return loss, type_loss, coord_loss, heat_loss, coord_num
 
+def _prepare_video_tensor(
+    t: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """将 GPU 上的视频批张量统一转成 (B, T, 3, H, W) ∈ [0, 1]。
+
+    兼容两种输入格式：
+      - 4 维 (B, T, H*3//2, W) uint8：raw YUV420p，直接在 GPU 上转 RGB+CHW；
+      - 5 维 (B, T, 3, H, W) uint8/float32：标准 RGB CHW。
+    """
+    if t.dim() == 4:
+        return D.yuv420p_to_rgb_chw(t, out_dtype=out_dtype)
+    if t.dtype == torch.uint8:
+        return t.to(dtype=out_dtype).div_(255.0)
+    return t
+
+
 @torch.no_grad()
 def evaluate(
     model: M.Model,
@@ -167,14 +184,11 @@ def evaluate(
     epoch_size = 0
     total_coord_num = torch.zeros((), dtype=torch.long, device=device)
     for warmup, x, type_label, coord_label in val_loader:
-        warmup = warmup.to(device, non_blocking = True)
-        x = x.to(device, non_blocking = True)
-        if warmup.dtype == torch.uint8:
-            warmup = warmup.float().div_(255.0)
-        if x.dtype == torch.uint8:
-            x = x.float().div_(255.0)
-        type_label = type_label.to(device, non_blocking = True)
-        coord_label = coord_label.to(device, non_blocking = True)
+        in_dtype = autocast_dtype if amp_on else torch.float32
+        warmup = _prepare_video_tensor(warmup.to(device, non_blocking=True), out_dtype=in_dtype)
+        x = _prepare_video_tensor(x.to(device, non_blocking=True), out_dtype=in_dtype)
+        type_label = type_label.to(device, non_blocking=True)
+        coord_label = coord_label.to(device, non_blocking=True)
 
         with torch.amp.autocast("cuda", dtype=autocast_dtype, enabled=amp_on):
             logits, coords, h, _, heat = model(x, warmup, return_heat=True)
@@ -306,14 +320,11 @@ def train_chunks(
                     pg["lr"] = warm_lr
                 lr_now = warm_lr
 
-            warmup = warmup.to(device, non_blocking = True)
-            x = x.to(device, non_blocking = True)
-            if warmup.dtype == torch.uint8:
-                warmup = warmup.float().div_(255.0)
-            if x.dtype == torch.uint8:
-                x = x.float().div_(255.0)
-            type_label = type_label.to(device, non_blocking = True)
-            coord_label = coord_label.to(device, non_blocking = True)
+            in_dtype = autocast_dtype if amp_on else torch.float32
+            warmup = _prepare_video_tensor(warmup.to(device, non_blocking=True), out_dtype=in_dtype)
+            x = _prepare_video_tensor(x.to(device, non_blocking=True), out_dtype=in_dtype)
+            type_label = type_label.to(device, non_blocking=True)
+            coord_label = coord_label.to(device, non_blocking=True)
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=autocast_dtype, enabled=amp_on):
@@ -537,33 +548,39 @@ def main() -> None:
         f"lead_frames={C.lead_frames} | save_dir={C.save_dir}"
     )
 
-    train_dataset = D.VideoChunkDataset(
+    train_dataset = D.StreamingVideoChunkDataset(
         train_names,
         train_labels,
         train_starts,
         C.seq_len,
         C.warmup_len,
-        normalize=False,
         lead_frames=C.lead_frames,
+        shuffle=True,
+        shuffle_buffer=C.shuffle_buffer,
+        open_videos=C.open_videos,
+        seed=C.seed,
     )
-    val_dataset = D.VideoChunkDataset(
+    val_dataset = D.StreamingVideoChunkDataset(
         val_names,
         val_labels,
         val_starts,
         C.seq_len,
         C.warmup_len,
-        normalize=False,
         lead_frames=C.lead_frames,
+        shuffle=False,
+        shuffle_buffer=0,
+        open_videos=1,
+        seed=C.seed,
     )
 
     train_loader: DataLoader[Any] = DataLoader(
         train_dataset,
         batch_size=C.batch_size,
-        shuffle=True,
+        shuffle=False,
         num_workers=C.num_threads,
         pin_memory=C.pin_memory,
         persistent_workers=C.num_threads > 0,
-        prefetch_factor=4 if C.num_threads > 0 else None,
+        prefetch_factor=2 if C.num_threads > 0 else None,
     )
     val_loader: DataLoader[Any] = DataLoader(
         val_dataset,
@@ -572,7 +589,7 @@ def main() -> None:
         num_workers=C.num_threads,
         pin_memory=C.pin_memory,
         persistent_workers=C.num_threads > 0,
-        prefetch_factor=4 if C.num_threads > 0 else None,
+        prefetch_factor=2 if C.num_threads > 0 else None,
     )
     # val 只用于训练期选择 best.pt；最终测试直接用真实场景的连续视频推理，
     # 不复用这里的 val 结果作为最终指标。

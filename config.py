@@ -23,6 +23,8 @@ warmup_steps: int = 300         # 前 N 步线性 LR 预热 (0.1*lr -> lr)
 
 num_threads: int = 14
 batch_size: int = 48     # cpu视频解码
+shuffle_buffer: int = 64 # 每个 worker 内的随机打乱缓冲池大小（chunk 数，yuv420p 每 chunk 约 4.15MB）
+open_videos: int = 6     # 每个 worker 同时交错顺序解码的视频流数（保证跨谱面混洗多样性）
 device = "cuda"
 pin_memory: bool = True
 use_amp: bool = True            # 混合精度训练（仅 CUDA 生效）
