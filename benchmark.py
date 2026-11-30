@@ -53,7 +53,7 @@ DEVICE: str = "cuda" if torch.cuda.is_available() else "cpu"
 
 # 路径配置
 MODEL_DIR: Path = Path("./checkpoints")   # 模型权重目录
-MAP_ROOT: Path  = Path("./map-set-train")  # 谱面数据集根目录
+MAP_ROOT: Path  = Path("../map-set-test")  # 谱面数据集根目录
 OUTPUT_CSV: Path = Path("./benchmark_result.csv")  # 结果输出文件
 
 # 匹配规则

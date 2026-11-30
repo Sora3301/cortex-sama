@@ -401,15 +401,15 @@ def score_matches(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="视频推理 + Phira 计分")
-    p.add_argument("--ckpt", default=f"{C.save_dir}/best.pt", help=".pt 权重路径")
+    p.add_argument("--ckpt", default=f"./checkpoints/lead2/best.pt", help=".pt 权重路径")
     p.add_argument(
         "--video",
-        default="../map-set-video2/A Lasting Promise [AT Lv.18] [7039].mp4",
+        default="../map-set-video2/雪月舞华-Snow dance [HD Lv.11] [8225].mp4",
         help="待测试视频路径",
     )
     p.add_argument(
         "--label",
-        default="../map-set-labels/A_Lasting_Promise_[AT_Lv.18]_[7039]-e569d0fd.jsonl",
+        default="../map-set-labels/雪月舞华-Snow_dance_[HD_Lv.11]_[8225]-bdb2a750.jsonl",
         help="对应标签 JSONL 路径",
     )
     p.add_argument("--seq", type=int, default=1, help="每块帧数")

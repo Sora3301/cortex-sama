@@ -31,6 +31,7 @@ use_amp: bool = True            # 混合精度训练（仅 CUDA 生效）
 amp_dtype: str = "auto"         # "auto"(支持 bf16 优先 bf16，否则 fp16) / "bf16" / "fp16"
 
 save_dir: str = "checkpoints/lead2"
+resume: str = ""                # 续训路径："" 从头训 / "auto" 自动从 save_dir/last_state.pt(或 last.pt) 续训 / 具体 .pt 路径
 
 seq_len: int = 32
 warmup_len: int = 16

@@ -37,9 +37,13 @@ import torch.nn.functional as F
 import torch.optim, torch.cuda
 from torch.utils.data import DataLoader
 
+import argparse
 import csv
 import json
+import math
+import os
 import random
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -244,6 +248,66 @@ def evaluate(
     return metrics
 
 
+def _atomic_save(obj: Any, path: Path) -> None:
+    """原子写盘，避免保存过程中断导致 checkpoint 损坏。"""
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def _resolve_resume_path(resume: str | Path | None, save_path: Path) -> Path | None:
+    if resume is None:
+        return None
+    raw = str(resume).strip()
+    if not raw:
+        return None
+    if raw.lower() == "auto":
+        for name in ("last_state.pt", "last.pt"):
+            cand = save_path / name
+            if cand.is_file():
+                return cand
+        return None
+    p = Path(raw)
+    if not p.is_file():
+        raise FileNotFoundError(f"未找到续训 checkpoint: {p}")
+    return p
+
+
+def _infer_epoch_from_name(path: Path) -> int | None:
+    m = re.fullmatch(r"epoch_(\d+)", path.stem)
+    return int(m.group(1)) if m else None
+
+
+def _read_log_progress(log_file: Path) -> tuple[int, float]:
+    """从已有 train_log.csv 读取最后已完成 epoch 与历史最优 val_loss。"""
+    last_epoch = 0
+    best_val = float("inf")
+    if not log_file.is_file() or log_file.stat().st_size == 0:
+        return last_epoch, best_val
+    with log_file.open("r", encoding="utf-8", newline="") as rf:
+        reader = csv.DictReader(rf)
+        for row in reader:
+            try:
+                ep = int(row.get("epoch") or 0)
+                last_epoch = max(last_epoch, ep)
+            except ValueError:
+                pass
+            val_str = row.get("val_loss")
+            if val_str:
+                try:
+                    best_val = min(best_val, float(val_str))
+                except ValueError:
+                    pass
+    return last_epoch, best_val
+
+
+def _load_checkpoint_file(path: Path) -> Any:
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        return torch.load(path, map_location="cpu", weights_only=False)
+
+
 def train_chunks(
     model: M.Model,
     train_loader: DataLoader[Any],       # 训练集数据加载器
@@ -261,6 +325,9 @@ def train_chunks(
     amp_dtype: str = C.amp_dtype,
     grad_clip: float = C.grad_clip,
     warmup_steps: int = C.warmup_steps,
+    resume: str | Path | None = C.resume,
+    start_epoch_override: int | None = None,
+    reset_optim: bool = False,
 ) -> None:
     model.to(device)
     amp_on, autocast_dtype = resolve_amp(device, use_amp, amp_dtype)
@@ -288,6 +355,98 @@ def train_chunks(
         "val_loss", "val_type_loss", "val_coord_loss", "val_heat_loss", "val_acc", "val_coord_mae",
         "is_best", "lr",
     ]
+
+    start_epoch = 1
+    best_val_loss = float("inf")
+    global_step = 0
+
+    ckpt_path = _resolve_resume_path(resume, save_path)
+    if ckpt_path is not None:
+        ckpt = _load_checkpoint_file(ckpt_path)
+        is_full_state = (
+            isinstance(ckpt, dict)
+            and "state_dict" in ckpt
+            and ("optimizer" in ckpt or "epoch" in ckpt)
+        )
+        model_state = (
+            ckpt["state_dict"]
+            if isinstance(ckpt, dict) and "state_dict" in ckpt
+            else ckpt
+        )
+        model.load_state_dict(model_state)
+
+        log_last_epoch, log_best_val = _read_log_progress(log_file)
+        if is_full_state and not reset_optim:
+            if "optimizer" in ckpt and ckpt["optimizer"] is not None:
+                opt.load_state_dict(ckpt["optimizer"])
+            if scaler.is_enabled() and ckpt.get("scaler"):
+                scaler.load_state_dict(ckpt["scaler"])
+            resumed_epoch = int(ckpt.get("epoch", 0))
+            start_epoch = (
+                start_epoch_override
+                if start_epoch_override is not None
+                else resumed_epoch + 1
+            )
+            global_step = int(ckpt.get("global_step", 0))
+            best_val_loss = min(
+                float(ckpt.get("best_val_loss", float("inf"))),
+                log_best_val,
+            )
+            if "scheduler" in ckpt and ckpt["scheduler"] is not None:
+                scheduler.load_state_dict(ckpt["scheduler"])
+                if epochs > scheduler.T_max:
+                    scheduler.T_max = epochs
+                    scheduler.eta_min = lr * lr_min_ratio
+            print(
+                f"  resumed full state: {ckpt_path} "
+                f"(done_epoch={resumed_epoch} -> next={start_epoch}/{epochs}, "
+                f"global_step={global_step}, best_val_loss={best_val_loss:.4f}, "
+                f"lr={opt.param_groups[0]['lr']:.2e})"
+            )
+        else:
+            if reset_optim:
+                start_epoch = (
+                    start_epoch_override if start_epoch_override is not None else 1
+                )
+                global_step = 0
+                best_val_loss = log_best_val if start_epoch > 1 else float("inf")
+            else:
+                inferred = _infer_epoch_from_name(ckpt_path)
+                if inferred is None and ckpt_path.name == "last.pt" and log_last_epoch > 0:
+                    inferred = log_last_epoch
+                start_epoch = (
+                    start_epoch_override
+                    if start_epoch_override is not None
+                    else (inferred + 1 if inferred is not None else 1)
+                )
+                best_val_loss = log_best_val
+                if start_epoch > 1:
+                    done_ep = start_epoch - 1
+                    eta_min = lr * lr_min_ratio
+                    progress = min(1.0, done_ep / max(1, epochs))
+                    cur_lr = eta_min + (lr - eta_min) * 0.5 * (1.0 + math.cos(math.pi * progress))
+                    scheduler.last_epoch = done_ep
+                    for pg in opt.param_groups:
+                        pg["lr"] = cur_lr
+                    global_step = max(warmup_steps, done_ep * len(train_loader))
+            print(
+                f"  resumed weights-only: {ckpt_path} "
+                f"(reset_optim={reset_optim}, start_epoch={start_epoch}/{epochs}, "
+                f"best_val_loss={best_val_loss:.4f}, lr={opt.param_groups[0]['lr']:.2e})"
+            )
+    elif resume and str(resume).strip().lower() == "auto":
+        print(f"  resume=auto: {save_path} 中无已有 checkpoint，将从 Epoch 1 开始训练")
+
+    if start_epoch > epochs:
+        print(
+            f"  已完成目标轮数 (start_epoch={start_epoch} > epochs={epochs})，"
+            "如需继续请调大 --epochs。"
+        )
+        return
+
+    if isinstance(train_loader.dataset, D.StreamingVideoChunkDataset) and start_epoch > 1:
+        train_loader.dataset.set_epoch(start_epoch - 1)
+
     log_is_new = not log_file.exists() or log_file.stat().st_size == 0
     has_heat_cols = True
     if not log_is_new:
@@ -299,9 +458,9 @@ def train_chunks(
     if log_is_new:
         writer.writerow(log_header)
     print(f"  training log: {log_file}")
-    best_val_loss = float("inf")
-    global_step = 0
-    for i in range(1, epochs + 1):
+
+    checked_grads = False
+    for i in range(start_epoch, epochs + 1):
         model.train()
         lr_now = opt.param_groups[0]["lr"]   # 本轮实际使用的学习率
         step_idx = 0
@@ -327,7 +486,10 @@ def train_chunks(
             coord_label = coord_label.to(device, non_blocking=True)
 
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=autocast_dtype, enabled=amp_on):
+            # cache_enabled=False 防止旧版 PyTorch 在 warmup(no_grad) 与正式前向间复用无梯度权重缓存
+            with torch.amp.autocast(
+                "cuda", dtype=autocast_dtype, enabled=amp_on, cache_enabled=False
+            ):
                 logits, coords, h, _, heat = model(x, warmup, return_heat=True)
             loss, type_loss, coord_loss, heat_loss, coord_num = compute_loss(
                 logits, coords, type_label, coord_label, coord_w, class_weights,
@@ -336,6 +498,18 @@ def train_chunks(
 
             scale_before = scaler.get_scale() if scaler.is_enabled() else 0.0
             scaler.scale(loss).backward()
+            if not checked_grads and coord_num.item() > 0:
+                trainable = [
+                    (name, p) for name, p in model.named_parameters() if p.requires_grad
+                ]
+                missing = [name for name, p in trainable if p.grad is None]
+                if missing:
+                    raise RuntimeError(
+                        f"检测到 {len(missing)}/{len(trainable)} 个可训练参数无梯度"
+                        f"（疑似 autocast 缓存或计算图断开）: {missing[:8]}"
+                    )
+                print(f"  grad check passed: {len(trainable)}/{len(trainable)} trainable params have gradients")
+                checked_grads = True
             if grad_clip > 0:
                 if scaler.is_enabled():
                     scaler.unscale_(opt)
@@ -380,8 +554,8 @@ def train_chunks(
             scheduler.step()   # 本轮 opt.step 全部完成后更新学习率
 
         # 每轮保存权重快照（按 epoch 命名），last.pt 指向最新一轮；有验证集时另存 best.pt
-        torch.save(model.state_dict(), save_path / f"epoch_{i:03d}.pt")
-        torch.save(model.state_dict(), save_path / "last.pt")
+        _atomic_save(model.state_dict(), save_path / f"epoch_{i:03d}.pt")
+        _atomic_save(model.state_dict(), save_path / "last.pt")
         print(f"  saved epoch_{i:03d}.pt")
         metrics: dict[str, float] | None = None
         is_best = False
@@ -394,12 +568,28 @@ def train_chunks(
             if metrics["loss"] < best_val_loss:
                 best_val_loss = metrics["loss"]
                 is_best = True
-                torch.save(model.state_dict(), save_path / "best.pt")
+                _atomic_save(model.state_dict(), save_path / "best.pt")
                 print(
                     f"  saved best: {save_path / 'best.pt'}"
                     f" (val_loss={best_val_loss:.4f})"
                 )
             model.train()   # evaluate 内部切到了 eval，这里切回训练模式
+
+        # 保存完整可续训状态（含优化器、调度器、Scaler、epoch、global_step、best_val_loss）
+        _atomic_save(
+            {
+                "epoch": i,
+                "total_epochs": epochs,
+                "global_step": global_step,
+                "best_val_loss": best_val_loss,
+                "state_dict": model.state_dict(),
+                "optimizer": opt.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "scaler": scaler.state_dict() if scaler.is_enabled() else None,
+                "lead_frames": C.lead_frames,
+            },
+            save_path / "last_state.pt",
+        )
 
         # 每轮结束把 train/val 指标写入 CSV 日志
         row: list[object] = [i, avg_loss, avg_type_loss, avg_coord_loss]
@@ -525,7 +715,33 @@ def set_seed(seed: int) -> None:
     torch.backends.cudnn.allow_tf32 = True
 
 
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Cortex-Sama 模型训练（支持从 checkpoint 续训）")
+    p.add_argument(
+        "--resume",
+        default=C.resume,
+        help="续训 checkpoint 路径；填 'auto' 自动从 <save-dir>/last_state.pt（或 last.pt）续训；留空从头训练",
+    )
+    p.add_argument("--epochs", type=int, default=C.epochs, help="总训练轮数")
+    p.add_argument("--lr", type=float, default=C.lr, help="初始学习率")
+    p.add_argument("--batch-size", type=int, default=C.batch_size, help="批大小")
+    p.add_argument("--save-dir", default=C.save_dir, help="checkpoint 保存目录")
+    p.add_argument(
+        "--start-epoch",
+        type=int,
+        default=None,
+        help="手动指定续训起始 epoch（仅在从裸权重文件续训且需覆盖自动推断时使用）",
+    )
+    p.add_argument(
+        "--reset-optim",
+        action="store_true",
+        help="仅加载模型权重，重置优化器/学习率调度器/轮数（适合从 best.pt 微调）",
+    )
+    return p.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     set_seed(C.seed)
     dataPairs: dict[int, DataPair] = find_maps()
 
@@ -545,7 +761,7 @@ def main() -> None:
     print(
         f"训练谱面/样本: {len(set(train_names))}/{len(train_starts)} | "
         f"验证谱面/样本: {len(set(val_names))}/{len(val_starts)} | "
-        f"lead_frames={C.lead_frames} | save_dir={C.save_dir}"
+        f"lead_frames={C.lead_frames} | save_dir={args.save_dir} | resume={args.resume or 'none'}"
     )
 
     train_dataset = D.StreamingVideoChunkDataset(
@@ -575,7 +791,7 @@ def main() -> None:
 
     train_loader: DataLoader[Any] = DataLoader(
         train_dataset,
-        batch_size=C.batch_size,
+        batch_size=args.batch_size,
         shuffle=False,
         num_workers=C.num_threads,
         pin_memory=C.pin_memory,
@@ -584,7 +800,7 @@ def main() -> None:
     )
     val_loader: DataLoader[Any] = DataLoader(
         val_dataset,
-        batch_size=C.batch_size,
+        batch_size=args.batch_size,
         shuffle=False,
         num_workers=C.num_threads,
         pin_memory=C.pin_memory,
@@ -598,18 +814,21 @@ def main() -> None:
         model,
         train_loader,
         val_loader,
-        epochs = C.epochs,
-        lr = C.lr,
+        epochs = args.epochs,
+        lr = args.lr,
         coord_w = C.coord_w,
         heat_w = C.heat_w,
         heat_sigma = C.heat_sigma,
         device = C.device,
-        save_dir=C.save_dir,
+        save_dir=args.save_dir,
         log_interval=C.log_interval,
         use_amp=C.use_amp,
         amp_dtype=C.amp_dtype,
         grad_clip=C.grad_clip,
         warmup_steps=C.warmup_steps,
+        resume=args.resume,
+        start_epoch_override=args.start_epoch,
+        reset_optim=args.reset_optim,
     )
     return
 

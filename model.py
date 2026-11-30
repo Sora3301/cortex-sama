@@ -384,6 +384,9 @@ class Model(nn.Module):
             if warmup.size(1) > 0:
                 with torch.no_grad():
                     _, _, h, cache, _ = self._forward(warmup)
+                # 防止部分 PyTorch 版本在同一 autocast 块内缓存 no_grad 产生的 requires_grad=False 权重副本
+                if torch.is_grad_enabled() and torch.is_autocast_enabled():
+                    torch.clear_autocast_cache()
                 out = self._forward(x, h, cache)
                 return out if return_heat else out[:4]
 

@@ -491,6 +491,10 @@ class StreamingVideoChunkDataset(
     def __len__(self) -> int:
         return self._total_chunks
 
+    def set_epoch(self, epoch: int) -> None:
+        """设置已完成轮数（续训时在首次迭代 DataLoader 前调用，使打乱序列与中断前衔接）。"""
+        self._iter_epoch = max(0, int(epoch))
+
     def __iter__(
         self,
     ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
