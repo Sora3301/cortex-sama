@@ -32,11 +32,11 @@ class CNNBackbone(nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """返回 (f4, f5)，形状分别为 (N,128,12,20) 和 (N,256,6,10)。"""
-        x = F.leaky_relu(self.conv1(x), 0.1)
-        x = F.leaky_relu(self.conv2(x), 0.1)
-        x = F.leaky_relu(self.conv3(x), 0.1)
-        f4 = F.leaky_relu(self.conv4(x), 0.1)
-        f5 = F.leaky_relu(self.conv5(f4), 0.1)
+        x = F.leaky_relu(self.conv1(x), 0.1, inplace=True)
+        x = F.leaky_relu(self.conv2(x), 0.1, inplace=True)
+        x = F.leaky_relu(self.conv3(x), 0.1, inplace=True)
+        f4 = F.leaky_relu(self.conv4(x), 0.1, inplace=True)
+        f5 = F.leaky_relu(self.conv5(f4), 0.1, inplace=True)
         return f4, f5
 
 
@@ -253,7 +253,7 @@ class TypeHead(nn.Module):
         gru_hidden: int = 256,
         slot_emb_dim: int = 16,
         n_slots: int = C.n_slot,
-        n_types: int = 4,
+        n_types: int = C.n_types,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
@@ -320,7 +320,9 @@ class TypeHead(nn.Module):
 
 
 class Model(nn.Module):
-    def __init__(self) -> None:
+    VALID_STAGES = ("pretrain", "full", "finetune")
+
+    def __init__(self, n_types: int = C.n_types) -> None:
         super().__init__()
         self.backbone = CNNBackbone()
         self.fpn = FPNFusion()
@@ -330,7 +332,45 @@ class Model(nn.Module):
             n_slots=C.n_slot,
             out_size=(24, 40),
         )
-        self.head = TypeHead()
+        self.head = TypeHead(n_slots=C.n_slot, n_types=n_types)
+        self._train_stage: str = "full"
+        self._freeze_visual: bool = False
+
+    def set_train_stage(self, stage: str) -> None:
+        """设置训练阶段并配置参数冻结与模块 train/eval 状态：
+        - "pretrain": 仅训练视觉与定位分支 (backbone / fpn / tcn / heatmap_head)，冻结并跳过 TypeHead
+        - "full":     全量联合训练所有模块
+        - "finetune": 后训练模式，冻结视觉与定位分支，仅训练 TypeHead
+        """
+        if stage not in self.VALID_STAGES:
+            raise ValueError(f"不支持的训练阶段: {stage!r}，可选: {self.VALID_STAGES}")
+        self._train_stage = stage
+        self._freeze_visual = stage == "finetune"
+
+        visual_mods = (self.backbone, self.fpn, self.tcn, self.heatmap_head)
+        for mod in visual_mods:
+            for p in mod.parameters():
+                p.requires_grad = stage != "finetune"
+            if stage == "finetune":
+                mod.eval()
+
+        for p in self.head.parameters():
+            p.requires_grad = stage != "pretrain"
+        if stage == "pretrain":
+            self.head.eval()
+
+    def set_freeze_visual(self, frozen: bool = True) -> None:
+        """兼容旧接口：冻结 backbone / fpn / tcn / heatmap_head，仅训练 TypeHead。"""
+        self.set_train_stage("finetune" if frozen else "full")
+
+    def train(self, mode: bool = True) -> Model:
+        super().train(mode)
+        if self._train_stage == "finetune":
+            for mod in (self.backbone, self.fpn, self.tcn, self.heatmap_head):
+                mod.eval()
+        elif self._train_stage == "pretrain":
+            self.head.eval()
+        return self
 
     def _extract_features(
         self,
@@ -353,13 +393,39 @@ class Model(nn.Module):
         tcn_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         # x: (B, T, 3, H, W)
-        f5, fused, B, T = self._extract_features(x)
+        if self._train_stage == "pretrain":
+            _, fused, B, T = self._extract_features(x)
+            local, tcn_cache = self.tcn(fused, tcn_cache)
+            local_flat = local.reshape(B * T, *local.shape[2:])
+            heat = self.heatmap_head(local_flat)
+            coords_flat, _ = heatmap_to_coords_and_prob(heat)
+            logits = coords_flat.new_zeros((B, T, self.head.n_slots, self.head.n_types))
+            h_out = (
+                h
+                if h is not None
+                else coords_flat.new_zeros((1, B, self.head.gru.hidden_size))
+            )
+            coords = coords_flat.view(B, T, self.head.n_slots, 2)
+            heat_out = heat.view(B, T, self.head.n_slots, *heat.shape[2:])
+            return logits, coords, h_out, tcn_cache, heat_out
 
-        local, tcn_cache = self.tcn(fused, tcn_cache)       # (B,T,256,12,20)
-        local_flat = local.reshape(B * T, *local.shape[2:])  # (B*T,256,12,20)
+        if self._freeze_visual and torch.is_grad_enabled():
+            with torch.no_grad():
+                f5, fused, B, T = self._extract_features(x)
+                local, tcn_cache = self.tcn(fused, tcn_cache)
+                local_flat = local.reshape(B * T, *local.shape[2:])
+                heat = self.heatmap_head(local_flat)
+                coords_flat, prob = heatmap_to_coords_and_prob(heat)
+            # 清理冻结阶段可能产生的无梯度 autocast 缓存，确保 TypeHead 梯度正常
+            if torch.is_autocast_enabled():
+                torch.clear_autocast_cache()
+        else:
+            f5, fused, B, T = self._extract_features(x)
+            local, tcn_cache = self.tcn(fused, tcn_cache)       # (B,T,256,12,20)
+            local_flat = local.reshape(B * T, *local.shape[2:])  # (B*T,256,12,20)
 
-        heat = self.heatmap_head(local_flat)                 # (B*T,S,24,40)
-        coords_flat, prob = heatmap_to_coords_and_prob(heat)
+            heat = self.heatmap_head(local_flat)                 # (B*T,S,24,40)
+            coords_flat, prob = heatmap_to_coords_and_prob(heat)
 
         logits, h = self.head(f5, local_flat, prob, coords_flat, B, T, h)
         coords = coords_flat.view(B, T, self.head.n_slots, 2)
@@ -384,6 +450,9 @@ class Model(nn.Module):
             if warmup.size(1) > 0:
                 with torch.no_grad():
                     _, _, h, cache, _ = self._forward(warmup)
+                # 防止部分 PyTorch 版本在同一 autocast 块内缓存 no_grad 产生的 requires_grad=False 权重副本
+                if torch.is_grad_enabled() and torch.is_autocast_enabled():
+                    torch.clear_autocast_cache()
                 out = self._forward(x, h, cache)
                 return out if return_heat else out[:4]
 

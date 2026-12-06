@@ -51,6 +51,7 @@ TYPE_NAME = {
     Action_type.TYPE_DOWN: "down",
     Action_type.TYPE_HOLD: "hold",
     Action_type.TYPE_FLICK: "flick",
+    Action_type.TYPE_DRAG: "drag",
 }
 
 
@@ -158,10 +159,12 @@ def sync_device(device: torch.device) -> None:
 
 
 def load_model(ckpt: str, device: torch.device) -> Model:
-    model = Model()
     state = torch.load(ckpt, map_location="cpu", weights_only=True)
     if isinstance(state, dict) and "state_dict" in state:
         state = state["state_dict"]
+    head_w = state.get("head.type_head.weight")
+    n_types = int(head_w.shape[0]) if head_w is not None else C.n_types
+    model = Model(n_types=n_types)
     model.load_state_dict(state)
     model.to(device)
     model.eval()
@@ -175,6 +178,8 @@ def collect_gt_notes(labels: list[D.Frame_teacher]) -> list[NoteEvent]:
         for slot, item in enumerate(frame.slot):
             if item.type == Action_type.TYPE_FLICK:
                 kind = "flick"
+            elif item.type == Action_type.TYPE_DRAG:
+                kind = "drag"
             elif item.type == Action_type.TYPE_DOWN:
                 kind = "hold" if _has_hold_after(labels, t, item) else "tap"
             else:
@@ -272,6 +277,9 @@ def predict_notes(
             elif cur == Action_type.TYPE_FLICK:
                 onset = old != Action_type.TYPE_FLICK
                 kind = "flick"
+            elif cur == Action_type.TYPE_DRAG:
+                onset = old != Action_type.TYPE_DRAG
+                kind = "drag"
             else:
                 onset = False
                 kind = ""
@@ -346,8 +354,12 @@ def match_notes(
                 if gt.kind == "flick":
                     if pred.kind != "flick":
                         continue
-                elif pred.kind == "flick":
-                    continue
+                elif gt.kind == "drag":
+                    if pred.kind == "flick":
+                        continue
+                else:
+                    if pred.kind in ("flick", "drag"):
+                        continue
                 dx = abs(pred.x - gt.x)
                 if dx > MATCH_X:
                     continue
@@ -385,6 +397,12 @@ def score_matches(
                 scorer.commit(Judgement.PERFECT)
             else:
                 scorer.commit(Judgement.MISS)
+        elif gt.kind == "drag":
+            # Drag 在判定窗口内均给 Perfect，否则 Miss
+            if judgement in (Judgement.PERFECT, Judgement.GOOD, Judgement.BAD):
+                scorer.commit(Judgement.PERFECT)
+            else:
+                scorer.commit(Judgement.MISS)
         elif gt.kind == "hold":
             # Hold 头部只有 Perfect / Good / Miss
             if judgement is Judgement.PERFECT:
@@ -401,15 +419,15 @@ def score_matches(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="视频推理 + Phira 计分")
-    p.add_argument("--ckpt", default=f"{C.save_dir}/best.pt", help=".pt 权重路径")
+    p.add_argument("--ckpt", default=f"./checkpoints/best.pt", help=".pt 权重路径")
     p.add_argument(
         "--video",
-        default="../map-set-video2/A Lasting Promise [AT Lv.18] [7039].mp4",
+        default="../map-set-video2/雪月舞华-Snow dance [HD Lv.11] [8225].mp4",
         help="待测试视频路径",
     )
     p.add_argument(
         "--label",
-        default="../map-set-labels/A_Lasting_Promise_[AT_Lv.18]_[7039]-e569d0fd.jsonl",
+        default="../map-set-labels/雪月舞华-Snow_dance_[HD_Lv.11]_[8225]-bdb2a750.jsonl",
         help="对应标签 JSONL 路径",
     )
     p.add_argument("--seq", type=int, default=1, help="每块帧数")

@@ -29,6 +29,8 @@ htmlcov/
 .tox/
 .nox/
 checkpoints/
+*.onnx
+*.pt
 
 # Jupyter
 .ipynb_checkpoints/

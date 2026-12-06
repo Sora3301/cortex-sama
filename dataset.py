@@ -5,7 +5,7 @@ dataset.py —— 数据扫描、事件流解析、视频帧读取与 PyTorch Da
 1. Coordf_with_type / Frame_teacher —— 单帧标签结构：
      - Coordf_with_type: 一个槽位的动作类型 + 归一化坐标
      - Frame_teacher:   一帧的槽位列表（活跃槽位已按 (x, y, type) 规范排序）
-2. jsonPhase_to_ActionType(phase) —— 把事件流里的 down/hold/flick 映射成 Action_type
+2. jsonPhase_to_ActionType(phase) —— 把事件流里的 down/hold/flick/drag 映射成 Action_type
 3. parse_finger_jsonl(jsonl_path, total_frames=None) —— 解析预处理后的事件流 JSONL：
      - 每行 = 一个帧对象 {"frame": int, "events": [{"slot", "phase", "x", "y", ...}]}
      - 返回 list[Frame_teacher]，下标 i 严格对应视频第 i 帧
@@ -91,6 +91,8 @@ def jsonPhase_to_ActionType(phase: str) -> Action_type:
         return Action_type.TYPE_HOLD
     elif phase == "flick":
         return Action_type.TYPE_FLICK
+    elif phase == "drag":
+        return Action_type.TYPE_DRAG
     else:
         return Action_type.TYPE_IDLE
 
@@ -490,6 +492,10 @@ class StreamingVideoChunkDataset(
 
     def __len__(self) -> int:
         return self._total_chunks
+
+    def set_epoch(self, epoch: int) -> None:
+        """设置已完成轮数（续训时在首次迭代 DataLoader 前调用，使打乱序列与中断前衔接）。"""
+        self._iter_epoch = max(0, int(epoch))
 
     def __iter__(
         self,
