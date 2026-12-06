@@ -16,14 +16,15 @@
 ### 1.1 槽位与动作类别（[config.py](config.py)）
 
 - **`n_slot = 6`**：单帧最多支持的并发动作槽位数（下标 `0 ~ 5`）。
-- **`Action_type(IntEnum)`**（共 `n_types = 4` 类）：
+- **`Action_type(IntEnum)`**（共 `n_types = 5` 类）：
 
 | 枚举名 | 整数值 | 推理 JSONL `phase` | 语义 |
 | :--- | :---: | :--- | :--- |
 | `TYPE_IDLE` | `0` | *(不输出)* | 空置槽位 |
-| `TYPE_DOWN` | `1` | `"down"` | 新按下（Tap / Drag / Hold 起始帧） |
-| `TYPE_HOLD` | `2` | `"hold"` | 持续按住或移动（Hold / Drag 后续帧） |
+| `TYPE_DOWN` | `1` | `"down"` | 新按下（Click / Hold 起始帧） |
+| `TYPE_HOLD` | `2` | `"hold"` | 持续按住或移动（Hold 后续帧） |
 | `TYPE_FLICK` | `3` | `"flick"` | 划动音符起始帧（Flick） |
+| `TYPE_DRAG` | `4` | `"drag"` | 接龙音符（Drag，实机以无 `Started` 的滑触注入） |
 
 ### 1.2 图像与坐标空间
 
@@ -79,7 +80,7 @@ def forward(
 
 | 返回值 | 维度 | 形状（以 `320×180` 输入为例） | 数值/语义说明 |
 | :--- | :---: | :--- | :--- |
-| `logits` | **4 维** | `(B, T, 6, 4)` | 各帧各槽位的动作分类原始 logits（未做 `softmax`） |
+| `logits` | **4 维** | `(B, T, 6, 5)` | 各帧各槽位的动作分类原始 logits（未做 `softmax`） |
 | `coords` | **4 维** | `(B, T, 6, 2)` | 由热力图经空间 `softmax` + soft-argmax 得到的归一化坐标 `(x, y) ∈ [-1, 1]` |
 | `h` | **3 维** | `(1, B, 256)` | 更新后的 GRU 隐状态 |
 | `tcn_cache` | **5 维** | `(B, min(T_all, 14), 256, 12, 20)` | 更新后的 `CausalTCN` 特征缓存（`T_all` 为历史缓存帧数与本次 `T` 之和，最多截取最后 `14` 帧） |
@@ -126,7 +127,7 @@ for chunk in video_chunks:  # chunk: (1, seq, 3, 180, 320), float32 ∈ [0, 1]
 ```
 
 - `frame`: 帧号（`int`，从 `0` 开始）。
-- `events`: 事件列表，每项至少包含 `phase`（`"down"` / `"hold"` / `"flick"`，其余值映射为 `TYPE_IDLE`）、`x`、`y`（`float`，非有限数 `NaN`/`Inf` 会被跳过）。
+- `events`: 事件列表，每项至少包含 `phase`（`"down"` / `"hold"` / `"flick"` / `"drag"`，其余值映射为 `TYPE_IDLE`）、`x`、`y`（`float`，非有限数 `NaN`/`Inf` 会被跳过）。
 - **过滤规则**：在 `build_chunks` 滑窗采样 `[frame, frame + seq_len)` 时，若窗内任一帧活跃槽位数 `> n_slot (6)`，或存在 `abs(x) > 0.85` / `abs(y) > 0.85` 的越界标签（`Frame_teacher.isDad()`），则丢弃该样本。
 
 ### 3.3 `VideoChunkDataset` 输出样本格式
@@ -137,12 +138,12 @@ for chunk in video_chunks:  # chunk: (1, seq, 3, 180, 320), float32 ∈ [0, 1]
 | :--- | :--- | :--- | :--- |
 | `warmup` | `(warmup, 3, H, W)` | `float32 ∈ [0, 1]` 或 `uint8` | `[start - warmup, start)` 帧；`normalize=False` 时返回 `uint8`，由训练循环移至 GPU 后执行 `.float().div_(255.0)` |
 | `x` | `(T, 3, H, W)` | `float32 ∈ [0, 1]` 或 `uint8` | `[start, start + T)` 目标帧 |
-| `type_label` | `(T, 6)` | `torch.int64` | 动作类型真值 `0 ~ 3`，空余槽位填 `0` |
+| `type_label` | `(T, 6)` | `torch.int64` | 动作类型真值 `0 ~ 4`，空余槽位填 `0` |
 | `coord_label` | `(T, 6, 2)` | `torch.float32` | 归一化坐标真值，空余槽位填 `(0.0, 0.0)` |
 
 ### 3.4 损失函数接口（`train.compute_loss`）
 
-- **`type_loss`**：对全部 `(B * T * 6)` 个槽位计算加权交叉熵，默认权重 `class_weight = [0.1, 1.0, 1.0, 4.0]`。
+- **`type_loss`**：对全部 `(B * T * 6)` 个槽位计算加权交叉熵，默认权重 `class_weight = [0.1, 1.0, 1.0, 4.0, 1.5]`。
 - **`coord_loss`**：仅在活跃掩码 `active_mask = (type_label > 0)` 上计算：
   $$\text{coord\_loss} = \frac{\sum_{\text{active}} \|\hat{c} - c\|^2_2}{2 \cdot \max(N_{\text{active}}, 1)}$$
 - **`heat_loss`**：由 `coord_label` 按 `heat_sigma = 1.2` 生成 `24×40` 归一化高斯分布目标，与 `log_softmax(heat)` 计算 KL 散度，并仅对活跃槽位求平均。

@@ -11,7 +11,7 @@
        - tcn_cache : (B, 14, 256, 12, 20) float32，TCN 历史特征缓存（首帧传全 0）
        - tcn_mask  : (B, 14)             float32，TCN 有效帧掩码（首帧传全 0）
     4. 输出张量：
-       - logits        : (B, T, 6, 4)          float32
+       - logits        : (B, T, 6, 5)          float32（按权重自动适配 4/5 分类）
        - coords        : (B, T, 6, 2)          float32，归一化坐标 ∈ [-1, 1]
        - h_out         : (1, B, 256)           float32
        - tcn_cache_out : (B, 14, 256, 12, 20)  float32
@@ -188,10 +188,12 @@ def _onnx_adaptive_pool_patch(enabled: bool) -> Iterator[None]:
 
 
 def load_model(ckpt_path: str | Path, device: torch.device) -> Model:
-    model = Model()
     state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     if isinstance(state, dict) and "state_dict" in state:
         state = state["state_dict"]
+    head_w = state.get("head.type_head.weight")
+    n_types = int(head_w.shape[0]) if head_w is not None else 5
+    model = Model(n_types=n_types)
     model.load_state_dict(state)
     model.to(device)
     model.eval()
